@@ -42,7 +42,6 @@ possible_cc_flags = [
                   '-Wcast-align',
                   '-Wcast-qual',
                   '-Wformat-security',
-                  '-Winline',
                   '-Wmissing-declarations',
                   '-Wmissing-prototypes',
                   '-Wnested-externs',
