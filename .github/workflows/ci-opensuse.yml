@@ -57,7 +57,7 @@ jobs:
     - name: Install devel packages
       run: |
         zypper ref
-        zypper --non-interactive in --no-recommends meson gcc valgrind docbook5-xsl-stylesheets libxslt-tools libcurl-devel systemd-devel libeconf-devel
+        zypper --non-interactive in --no-recommends meson gcc valgrind docbook5-xsl-stylesheets libxslt-tools systemd-devel libeconf-devel
 
     - name: Setup meson
       run: meson setup build --auto-features=enabled -Db_sanitize=address,undefined -Dwerror=true -Ddebug=true
