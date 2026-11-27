@@ -39,6 +39,7 @@ help_pkexec(void)
 int
 main_pkexec(int argc, char *argv[])
 {
+  _cleanup_free_ char *chdir_home = NULL;
   config_t cfg = {};
   char *opt_user = "root";
   bool opt_keep_cwd = false;
@@ -102,12 +103,13 @@ main_pkexec(int argc, char *argv[])
 
   if (!opt_keep_cwd)
     {
-      cfg.chdir = strdup(pw->pw_dir);
-      if (!cfg.chdir)
+      chdir_home = strdup(pw->pw_dir);
+      if (!chdir_home)
 	{
 	  fprintf(stderr, "Out of memory.\n");
 	  return -ENOMEM;
 	}
+      cfg.chdir = chdir_home;
     }
 
   // No PROGRAM to run, use standard shell
