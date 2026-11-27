@@ -353,6 +353,15 @@ acquire_shell_pty(const config_t *cfg, char **cmdline,
 				    SD_JSON_BUILD_PAIR_STRING("frontendType", "null"),
 				    SD_JSON_BUILD_PAIR_STRING("backendType", "shell"),
 				    SD_JSON_BUILD_PAIR_BOOLEAN("monitor", true),
+				    /* By default, losing our monitor connection for any reason (clean exit, a
+				       killed terminal, even exec0 itself being killed) immediately hangs up the
+				       PTY, ending the backend shell with it -- the same "closing the terminal
+				       ends the session" behaviour su(1)/sudo(8) users expect, and one that
+				       doesn't rely on exec0 running any cleanup code to take effect. Sessions
+				       started via --detach opt out of this, trading it for the ability to
+				       survive a deliberate detach (or any other disconnect) so they can be
+				       reattached later via --attach. */
+				    SD_JSON_BUILD_PAIR_BOOLEAN("hangUpOnDisconnect", !cfg->detachable),
 				    SD_JSON_BUILD_PAIR_BOOLEAN("inBandResize", true),
 				    SD_JSON_BUILD_PAIR_CONDITION(!!cfg->name, "name", SD_JSON_BUILD_STRING(cfg->name)),
 				    SD_JSON_BUILD_PAIR_CONDITION(!!cfg->description, "description", SD_JSON_BUILD_STRING(cfg->description)),
@@ -867,6 +876,60 @@ shall_tint_background(const config_t *cfg)
   return true;
 }
 
+/* Prefix key for exec0's own detach feature (tmux-style): Ctrl-b, released, then 'd' detaches from the
+   session's monitor connection without ending the backend behind it. This only actually leaves the backend
+   running if the session was acquired with hangUpOnDisconnect: false in the first place (see --detach and
+   acquire_shell_pty()/acquire_attach_pty()); forward_pty() only recognizes this sequence at all when
+   cfg->detachable is set. Any key other than 'd' following the prefix is forwarded on its own (the
+   prefix itself is swallowed); pressing the prefix twice in a row forwards one literal prefix byte, mirroring
+   tmux's own convention. */
+#define DETACH_PREFIX '\x02' /* Ctrl-b */
+#define DETACH_KEY 'd'
+
+typedef struct {
+  bool enabled;
+  bool prefix_seen;
+} InputScanner;
+
+/* Scans 'n' freshly read bytes of our own input bound for the monitor connection, writing everything through
+   to 'out' except a recognized detach sequence, and sets '*detached' if that sequence was just completed (in
+   which case any remaining bytes of 'in' are discarded: nothing meaningful is expected to follow it within
+   the same read()). 'out' must have room for at least 'n' bytes. Returns the number of bytes written to
+   'out'. A no-op copy (returning n unchanged) if 'is->enabled' is false. */
+static size_t
+scan_input_for_detach(InputScanner *is, const char *in, size_t n, char *out, bool *detached)
+{
+  if (!is->enabled)
+    {
+      memcpy(out, in, n);
+      return n;
+    }
+
+  size_t out_len = 0;
+
+  for (size_t i = 0; i < n; i++)
+    {
+      char c = in[i];
+
+      if (is->prefix_seen)
+	{
+	  is->prefix_seen = false;
+	  if (c == DETACH_KEY)
+	    {
+	      *detached = true;
+	      return out_len;
+	    }
+	  out[out_len++] = c; /* swallow the prefix; forward this byte (including a repeated prefix itself) */
+	}
+      else if (c == DETACH_PREFIX)
+	is->prefix_seen = true;
+      else
+	out[out_len++] = c;
+    }
+
+  return out_len;
+}
+
 /* Copies bytes between our own stdin/stdout and the monitor connection, until the monitor connection is
    closed (i.e. the session ends) *and* (if 'watch' is given and actually watching anything) the backend
    unit has reported its final exit status: the PTY closing and the unit's D-Bus state settling are two
@@ -874,10 +937,19 @@ shall_tint_background(const config_t *cfg)
    status is only available from the latter (see unitwatch.h). Also filters CSI 2048/48 in-band resize
    traffic out of the monitor connection and replies to it (see terminal_stream_scan()), reports SIGWINCH-driven
    resizes of our own terminal the same way, and, if cfg->background_color is set and shall_tint_background()
-   agrees, tints the terminal background with it for the duration of the session. */
+   agrees, tints the terminal background with it for the duration of the session.
+
+   If 'cfg->detachable' is set, our own input is also scanned for the detach key sequence (see
+   scan_input_for_detach()); if seen, '*ret_detached' is set to true and this function returns 0 right away,
+   without waiting for the monitor connection or unit watch to settle, since neither is expected to happen
+   while the backend session keeps running on its own. '*ret_detached' is otherwise left false. */
 static int
-forward_pty(const config_t *cfg, int monitor_fd, int sigwinch_fd, UnitWatch *watch)
+forward_pty(const config_t *cfg, int monitor_fd, int sigwinch_fd, UnitWatch *watch, bool *ret_detached)
 {
+  *ret_detached = false;
+
+  InputScanner is = { .enabled = cfg->detachable };
+
   struct pollfd pollfds[4] = {
     { .fd = STDIN_FILENO, .events = POLLIN },
     { .fd = monitor_fd,   .events = POLLIN },
@@ -973,10 +1045,14 @@ forward_pty(const config_t *cfg, int monitor_fd, int sigwinch_fd, UnitWatch *wat
 	    pollfds[0].fd = -1;
 	  if (n > 0)
 	    {
+	      char filtered[sizeof buf];
+	      bool detached = false;
+	      size_t flen = scan_input_for_detach(&is, buf, (size_t) n, filtered, &detached);
+
 	      ssize_t off = 0;
-	      while (off < n)
+	      while (off < (ssize_t) flen)
 		{
-		  ssize_t w = write(monitor_fd, buf + off, n - off);
+		  ssize_t w = write(monitor_fd, filtered + off, (ssize_t) flen - off);
 		  if (w < 0)
 		    {
 		      if (errno == EINTR)
@@ -984,6 +1060,12 @@ forward_pty(const config_t *cfg, int monitor_fd, int sigwinch_fd, UnitWatch *wat
 		      return -errno;
 		    }
 		  off += w;
+		}
+
+	      if (detached)
+		{
+		  *ret_detached = true;
+		  return 0;
 		}
 	    }
 	}
@@ -1082,7 +1164,8 @@ run_pty_session(const config_t *cfg, char **cmdline)
         }
     }
 
-  r = forward_pty(cfg, monitor_fd, sigwinch_fd, &watch);
+  bool detached = false;
+  r = forward_pty(cfg, monitor_fd, sigwinch_fd, &watch, &detached);
 
   /* Undo the background tint applied at the start of forward_pty(), regardless of how the session
      ended: otherwise the terminal is left painted in the session's background color after the command
@@ -1115,6 +1198,241 @@ run_pty_session(const config_t *cfg, char **cmdline)
     {
       fprintf(stderr, "PTY forwarding failed: %s\n", strerror(-r));
       return r;
+    }
+
+  if (detached)
+    {
+      fprintf(stderr, "[detached from session '%s']\n", cfg->name);
+      fprintf(stderr, "Reattach with: exec0 --attach %s\n", cfg->name);
+      return 0;
+    }
+
+  return unit_watch_exit_status(&watch);
+}
+
+/* Connects to the broker and calls MonitorPty(), attaching to the pseudo TTY already registered under 'name'
+   (left behind by a previous "exec0 --detach <name>" session whose frontend has since disconnected -- see the
+   hangUpOnDisconnect comment in acquire_shell_pty() for why that leaves it running) instead of allocating a
+   new one. hangUpOnDisconnect is always false here: merely attaching to look at a session, or detaching from
+   it again, must never be what ends it -- the same convention ptyctl(1)'s own "monitor" command uses. */
+static int
+acquire_attach_pty(const char *name,
+		   int *ret_monitor_fd, char **ret_unit, char ***ret_track_buffer)
+{
+  int r;
+
+  _cleanup_(sd_varlink_unrefp) sd_varlink *vl = NULL;
+  r = sd_varlink_connect_address(&vl, VARLINK_SOCKET);
+  if (r < 0)
+    {
+      fprintf(stderr, "Failed to connect to %s: %s\n", VARLINK_SOCKET, strerror(-r));
+      return r;
+    }
+
+  r = sd_varlink_set_allow_fd_passing_input(vl, true);
+  if (r < 0)
+    {
+      fprintf(stderr, "Failed to enable file descriptor passing: %s\n", strerror(-r));
+      return r;
+    }
+
+  _cleanup_(sd_json_variant_unrefp) sd_json_variant *terminal_settings = NULL;
+  r = terminal_settings_to_json(&terminal_settings);
+  if (r < 0)
+    {
+      fprintf(stderr, "Failed to build terminal settings: %s\n", strerror(-r));
+      return r;
+    }
+
+  /* Ask for half a screenful of backlog, same default ptyctl(1) uses, so reattaching doesn't drop you onto a
+     blank screen; fall back to a fixed minimum if our own terminal size can't be determined. */
+  unsigned track_buffer_lines = 5;
+  struct winsize ws = {};
+  if (isatty(STDIN_FILENO) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) >= 0 && ws.ws_row > 0)
+    track_buffer_lines = ws.ws_row / 2 > 5 ? ws.ws_row / 2 : 5;
+
+  __attribute__((cleanup(polkit_agent_closep))) pid_t agent_pid = polkit_agent_open();
+
+  int input_fd = -1, output_fd = -1;
+  sd_json_variant *reply = NULL; /* borrowed from vl, do not unref */
+  const char *error_id = NULL;
+  r = sd_varlink_call_and_upgradebo(vl,
+				    "io.systemd.PTYBroker.MonitorPty",
+				    &reply,
+				    &error_id,
+				    &input_fd,
+				    &output_fd,
+				    SD_JSON_BUILD_PAIR_STRING("name", name),
+				    SD_JSON_BUILD_PAIR_UNSIGNED("trackBufferLines", track_buffer_lines),
+				    SD_JSON_BUILD_PAIR_BOOLEAN("hangUpOnDisconnect", false),
+				    SD_JSON_BUILD_PAIR_BOOLEAN("inBandResize", true),
+				    SD_JSON_BUILD_PAIR_VARIANT("terminalSettings", terminal_settings),
+				    SD_JSON_BUILD_PAIR_BOOLEAN("allowInteractiveAuthentication", true));
+  if (r < 0)
+    {
+      fprintf(stderr, "Failed to call MonitorPty(): %s\n", strerror(-r));
+      return r;
+    }
+  if (error_id)
+    {
+      if (streq(error_id, SD_VARLINK_ERROR_INTERACTIVE_AUTHENTICATION_REQUIRED))
+	fprintf(stderr,
+		"Failed to attach to session '%s': this operation requires authentication, and this "
+		"client did not allow interactive authentication for it.\n", name);
+      else if (streq(error_id, "io.systemd.PTYBroker.NoSuchPty"))
+	fprintf(stderr, "No such session: '%s'\n", name);
+      else
+	fprintf(stderr, "Failed to attach to session '%s' via ptybrokerd: %s\n", name, error_id);
+
+      if (input_fd >= 0)
+	close(input_fd);
+      if (output_fd >= 0)
+	close(output_fd);
+      return -EIO;
+    }
+
+  if (input_fd < 0)
+    {
+      fprintf(stderr, "Did not receive a monitor file descriptor from the broker.\n");
+      if (output_fd >= 0)
+	close(output_fd);
+      return -EPROTO;
+    }
+  if (output_fd >= 0)
+    close(output_fd);
+
+  if (ret_unit)
+    {
+      sd_json_variant *unit = sd_json_variant_by_key(reply, "unit");
+      *ret_unit = unit ? strdup(sd_json_variant_string(unit)) : NULL;
+    }
+
+  if (ret_track_buffer)
+    {
+      _cleanup_(strv_freep) char **tb = NULL;
+      sd_json_variant *buffer = sd_json_variant_by_key(reply, "trackBuffer");
+
+      if (buffer)
+	{
+	  size_t n = sd_json_variant_elements(buffer);
+
+	  tb = calloc(n + 1, sizeof(char *));
+	  if (!tb)
+	    {
+	      close(input_fd);
+	      return -ENOMEM;
+	    }
+
+	  for (size_t i = 0; i < n; i++)
+	    {
+	      tb[i] = strdup(sd_json_variant_string(sd_json_variant_by_index(buffer, i)));
+	      if (!tb[i])
+		{
+		  close(input_fd);
+		  return -ENOMEM;
+		}
+	    }
+	}
+      *ret_track_buffer = TAKE_PTR(tb);
+    }
+
+  *ret_monitor_fd = input_fd;
+
+  return 0;
+}
+
+/* Attaches to the pseudo TTY registered under 'name' with ptybrokerd and forwards our terminal to it, the same
+   way run_pty_session() does for a freshly acquired one -- including being able to detach from it again (see
+   scan_input_for_detach()), which here is always enabled: only a detachable session (hangUpOnDisconnect:
+   false) could ever have survived long enough, and been found by name, to be attached to in the first place.
+
+   Return value conventions are the same as run_pty_session()'s, except that there may be no exit status to
+   report at all yet (the backend may still be running when we detach again, rather than having exited). */
+int
+run_pty_attach(const config_t *cfg, const char *name)
+{
+  _cleanup_close_ int monitor_fd = -EBADF;
+  _cleanup_free_ char *unit = NULL;
+  _cleanup_(strv_freep) char **track_buffer = NULL;
+  int r;
+
+  // drop privileges for the case the binary is e.g. setuid
+  r = drop_privs();
+  if (r < 0)
+    return r;
+
+  r = acquire_attach_pty(name, &monitor_fd, &unit, &track_buffer);
+  if (r < 0)
+    return r;
+
+  _cleanup_(unit_watch_done) UnitWatch watch = {};
+  if (unit)
+    {
+      r = unit_watch_start(unit, &watch);
+      if (r < 0)
+        fprintf(stderr, "Warning: failed to watch unit '%s', exit status will not be available: %s\n",
+                unit, strerror(-r));
+    }
+
+  signal(SIGPIPE, SIG_IGN);
+
+  /* Replay the backlog while the terminal is still in its normal (cooked) mode, before forward_pty() switches
+     it to raw mode, the same way ptyctl(1) does. */
+  for (char **line = track_buffer; line && *line; line++)
+    printf("%s\n", *line);
+  fflush(stdout);
+
+  r = set_raw_terminal();
+  if (r < 0)
+    fprintf(stderr, "Warning: failed to switch terminal to raw mode: %s\n",
+            strerror(-r));
+
+  _cleanup_close_ int sigwinch_fd = -EBADF;
+  if (isatty(STDIN_FILENO))
+    {
+      sigwinch_fd = make_sigwinch_fd();
+      if (sigwinch_fd < 0)
+        {
+          fprintf(stderr,
+                  "Warning: failed to watch for terminal size changes: %s\n",
+                  strerror(-sigwinch_fd));
+          sigwinch_fd = -EBADF;
+        }
+    }
+
+  bool detached = false;
+  r = forward_pty(cfg, monitor_fd, sigwinch_fd, &watch, &detached);
+
+  /* See run_pty_session() for why this is needed. */
+  if (shall_tint_background(cfg))
+    {
+      static const char reset[] = "\x1b[0m\x1b[K";
+      ssize_t off = 0;
+      while (off < (ssize_t) sizeof reset - 1)
+        {
+          ssize_t w = write(STDOUT_FILENO, reset + off, sizeof reset - 1 - off);
+          if (w < 0)
+            {
+              if (errno == EINTR)
+                continue;
+              break; /* best-effort: a failure here shouldn't abort the whole session */
+            }
+          off += w;
+        }
+    }
+
+  restore_terminal();
+
+  if (r < 0)
+    {
+      fprintf(stderr, "PTY forwarding failed: %s\n", strerror(-r));
+      return r;
+    }
+
+  if (detached)
+    {
+      fprintf(stderr, "[detached from session '%s']\n", name);
+      return 0;
     }
 
   return unit_watch_exit_status(&watch);

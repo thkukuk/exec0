@@ -17,6 +17,7 @@ typedef struct {
   char *whitelist_env;
   bool verbose;
   char *background_color;
+  bool detachable;
 } config_t;
 
 /* Upper bound on the length of a --background argument / "background" config value we accept: generous

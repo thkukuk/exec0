@@ -21,6 +21,11 @@
         <arg choice="opt" rep="repeat"><replaceable>argument</replaceable></arg>
       </arg>
     </cmdsynopsis>
+    <cmdsynopsis>
+      <command>exec0</command>
+      <arg choice="plain">--attach</arg>
+      <arg choice="plain"><replaceable>name</replaceable></arg>
+    </cmdsynopsis>
   </refsynopsisdiv>
 
   <refsect1 xml:id="description">
@@ -59,11 +64,35 @@
       With no <replaceable>command</replaceable> given, <command>exec0</command> runs a shell for the
       target user, the same as <option>-s</option>/<option>--shell</option>.
     </para>
+    <para>
+      By default, a session ends as soon as <command>exec0</command> disconnects from
+      <citerefentry><refentrytitle>systemd-ptybrokerd</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
+      for whatever reason (a clean exit, a killed terminal, or <command>exec0</command> itself being
+      killed): the backend shell or command is hung up along with it, the same way it would be if it had
+      been run directly. A session started with <option>--detach</option> instead keeps running
+      independently of <command>exec0</command>, and can be detached from deliberately by pressing
+      <keycombo><keycap>Ctrl</keycap><keycap>b</keycap></keycombo>, released, then
+      <keycap>d</keycap>. Such a session can later be resumed with <option>--attach</option> (which also
+      detaches the same way), listed with <command>ptyctl list</command>, and ended explicitly with
+      <command>ptyctl hangup</command>; see
+      <citerefentry><refentrytitle>ptyctl</refentrytitle><manvolnum>1</manvolnum></citerefentry>.
+    </para>
   </refsect1>
 
   <refsect1 xml:id="options">
     <title>Options</title>
     <variablelist>
+      <varlistentry>
+        <term><option>--attach</option> <replaceable>name</replaceable></term>
+        <listitem>
+          <para>Reattach to the session previously registered under <replaceable>name</replaceable> by
+          <option>--detach</option>, forwarding the terminal to it the same way a freshly started
+          session would be, including replaying some recent backlog. Detaching from it again works the
+          same way as for a session started with <option>--detach</option> (see above). Mutually
+          exclusive with all other options.</para>
+        </listitem>
+      </varlistentry>
+
       <varlistentry>
         <term><option>--background</option> <replaceable>color</replaceable></term>
         <listitem>
@@ -135,9 +164,18 @@
       </varlistentry>
 
       <varlistentry>
+        <term><option>--detach</option> <replaceable>name</replaceable></term>
+        <listitem>
+          <para>Like <option>--name</option>, but also let the session survive being detached from (see
+          above) instead of ending as soon as <command>exec0</command> disconnects. Mutually exclusive
+          with <option>--name</option>.</para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry>
         <term><option>--name</option> <replaceable>name</replaceable></term>
         <listitem>
-          <para>Set the name of the pty session.</para>
+          <para>Set the name of the pty session. Mutually exclusive with <option>--detach</option>.</para>
         </listitem>
       </varlistentry>
 
@@ -216,6 +254,9 @@
     <para>
       <citerefentry>
         <refentrytitle>systemd-ptybrokerd</refentrytitle><manvolnum>8</manvolnum>
+      </citerefentry>,
+      <citerefentry>
+        <refentrytitle>ptyctl</refentrytitle><manvolnum>1</manvolnum>
       </citerefentry>,
       <citerefentry>
         <refentrytitle>exec0-pkexec</refentrytitle><manvolnum>1</manvolnum>

@@ -179,6 +179,7 @@ usage_exec0(FILE *fp)
 {
   fprintf(fp,
 	  "exec0 [-u user] [-g group] [-i | -s] [-E] [-D path] [VAR=value]... [COMMAND [ARGUMENT...]]\n"
+          "exec0 --attach <name>\n"
           "exec0 -h | -v | -q | -V\n");
 }
 
@@ -196,6 +197,9 @@ help_exec0(void)
          "  -h, --help                  Display this help message and exit\n"
          "  -i, --login                 Run a login shell as the target user\n"
          "      --name <name>           Set the name of the pty session\n"
+         "      --detach <name>         Like --name, but allow the session to be detached (with\n"
+         "                              Ctrl-b d) and reattached later; conflicts with --name\n"
+         "      --attach <name>         Reattach to a previously detached session\n"
          "  -s, --shell                 Run a shell as the target user\n"
 	 "      --background <color>    Set ANSI color for background\n"
 	 "  -q, --quiet                 Be quit, disables verbose settings\n"
@@ -308,7 +312,44 @@ main_exec0(int argc, char *argv[])
               usage_exec0(stderr);
               return -EINVAL;
             }
+          if (cfg.detachable)
+            {
+              fprintf(stderr, "exec0: you may not specify both --name and --detach\n");
+              usage_exec0(stderr);
+              return -EINVAL;
+            }
           cfg.name = argv[n];
+        }
+      else if (streq(arg, "--detach"))
+        {
+          if (++n >= argc)
+            {
+              fprintf(stderr, "exec0: option requires an argument -- 'detach'\n");
+              usage_exec0(stderr);
+              return -EINVAL;
+            }
+          if (cfg.name)
+            {
+              fprintf(stderr, "exec0: you may not specify both --name and --detach\n");
+              usage_exec0(stderr);
+              return -EINVAL;
+            }
+          cfg.name = argv[n];
+          cfg.detachable = true;
+        }
+      else if (streq(arg, "--attach"))
+        {
+          if (++n >= argc)
+            {
+              fprintf(stderr, "exec0: option requires an argument -- 'attach'\n");
+              usage_exec0(stderr);
+              return -EINVAL;
+            }
+          /* Only a detachable session (hangUpOnDisconnect: false) can ever be found by name to attach
+             to in the first place, so it is always safe -- and desirable -- to also be able to detach
+             from it again the same way. */
+          cfg.detachable = true;
+          return run_pty_attach(&cfg, argv[n]);
         }
       else if (streq(arg, "--description"))
         {
