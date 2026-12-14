@@ -549,6 +549,9 @@ inband_resize_maybe_report(TerminalScanner *ts, int monitor_fd)
 	{
 	  if (errno == EINTR)
 	    continue;
+	  if (errno == EPIPE || errno == ECONNRESET)
+	    /* The broker closed the session*/
+	    return 0;
 	  return -errno;
 	}
       off += w;
@@ -1057,6 +1060,14 @@ forward_pty(const config_t *cfg, int monitor_fd, int sigwinch_fd, UnitWatch *wat
 		    {
 		      if (errno == EINTR)
 			continue;
+		      if (errno == EPIPE || errno == ECONNRESET)
+			{
+			  /* The session already ended while input isn't fully read.
+                 Drop the input and stop reading more, but don't error-out
+                 because the output may still be pending. */
+			  pollfds[0].fd = -1;
+			  break;
+			}
 		      return -errno;
 		    }
 		  off += w;
@@ -1074,6 +1085,8 @@ forward_pty(const config_t *cfg, int monitor_fd, int sigwinch_fd, UnitWatch *wat
 	{
 	  char buf[4096];
 	  ssize_t n = read(monitor_fd, buf, sizeof buf);
+	  if (n < 0 && errno == ECONNRESET)
+	    n = 0; /* the broker closed with unread input: treat as a clean EOF */
 	  if (n < 0 && errno != EINTR && errno != EAGAIN)
 	    return -errno;
 	  if (n == 0)
